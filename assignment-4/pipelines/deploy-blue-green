@@ -1,0 +1,293 @@
+// Blue-Green Deployment Pipeline
+// Task 7: Zero-downtime deployments to AWS
+
+@Library('jenkins-shared-library') _
+
+pipeline {
+    agent {
+        label 'linux-agent'
+    }
+
+    parameters {
+        choice(
+            name: 'DEPLOYMENT_ENV',
+            choices: ['staging', 'production'],
+            description: 'Target environment'
+        )
+        string(
+            name: 'IMAGE_TAG',
+            description: 'Docker image tag to deploy',
+            defaultValue: 'latest'
+        )
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 30, unit: 'MINUTES')
+        timestamps()
+    }
+
+    environment {
+        AWS_REGION = "us-east-1"
+        ALB_ARN = credentials('alb-arn')
+        MAIN_LISTENER_ARN = credentials('main-listener-arn')
+        BLUE_ASG = "devops-app-asg-blue"
+        GREEN_ASG = "devops-app-asg-green"
+        BLUE_TG = credentials('blue-target-group-arn')
+        GREEN_TG = credentials('green-target-group-arn')
+        ECR_REPO = credentials('ecr-repository-url')
+        SLACK_WEBHOOK = credentials('slack-webhook')
+        DEPLOYMENT_LOG_BUCKET = credentials('deployment-log-bucket')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "=== Checking out code ==="
+                    checkout scm
+                }
+            }
+        }
+
+        stage('Determine Color') {
+            steps {
+                script {
+                    echo "=== Determining which color is currently live ==="
+                    sh '''
+                        set +e
+                        ACTIVE_TG=$(aws elbv2 describe-listeners \
+                            --listener-arns ${MAIN_LISTENER_ARN} \
+                            --query 'Listeners[0].DefaultActions[0].TargetGroupArn' \
+                            --output text)
+                        
+                        if [[ $ACTIVE_TG == *"blue"* ]]; then
+                            echo "CURRENT_COLOR=blue" >> $WORKSPACE/deployment.env
+                            echo "IDLE_COLOR=green" >> $WORKSPACE/deployment.env
+                            echo "IDLE_ASG=${GREEN_ASG}" >> $WORKSPACE/deployment.env
+                            echo "IDLE_TG=${GREEN_TG}" >> $WORKSPACE/deployment.env
+                        else
+                            echo "CURRENT_COLOR=green" >> $WORKSPACE/deployment.env
+                            echo "IDLE_COLOR=blue" >> $WORKSPACE/deployment.env
+                            echo "IDLE_ASG=${BLUE_ASG}" >> $WORKSPACE/deployment.env
+                            echo "IDLE_TG=${BLUE_TG}" >> $WORKSPACE/deployment.env
+                        fi
+                        
+                        source $WORKSPACE/deployment.env
+                        echo "Current color: $CURRENT_COLOR → Deploying to: $IDLE_COLOR"
+                    '''
+                    load "${WORKSPACE}/deployment.env"
+                }
+            }
+        }
+
+        stage('Update Idle ASG') {
+            steps {
+                script {
+                    echo "=== Updating idle ASG with new image ==="
+                    sh '''
+                        source $WORKSPACE/deployment.env
+                        
+                        echo "Scaling ${IDLE_ASG} to desired capacity..."
+                        
+                        # Update desired capacity to match production
+                        aws autoscaling set-desired-capacity \
+                            --auto-scaling-group-name ${IDLE_ASG} \
+                            --desired-capacity 2 \
+                            --region ${AWS_REGION}
+                        
+                        echo "Waiting for instances to launch..."
+                        sleep 30
+                    '''
+                }
+            }
+        }
+
+        stage('Wait for Healthy Targets') {
+            steps {
+                script {
+                    echo "=== Waiting for idle target group to become healthy ==="
+                    sh '''
+                        source $WORKSPACE/deployment.env
+                        
+                        for i in {1..30}; do
+                            HEALTHY=$(aws elbv2 describe-target-health \
+                                --target-group-arn ${IDLE_TG} \
+                                --query 'length(TargetHealthDescriptions[?TargetHealth.State==`healthy`])' \
+                                --output text)
+                            
+                            TOTAL=$(aws elbv2 describe-target-health \
+                                --target-group-arn ${IDLE_TG} \
+                                --query 'length(TargetHealthDescriptions)' \
+                                --output text)
+                            
+                            echo "Targets: $HEALTHY/$TOTAL healthy"
+                            
+                            if [ "$HEALTHY" -ge 2 ] && [ "$HEALTHY" -eq "$TOTAL" ]; then
+                                echo "✓ All targets healthy!"
+                                break
+                            fi
+                            
+                            if [ $i -eq 30 ]; then
+                                echo "✗ Targets did not become healthy within timeout"
+                                exit 1
+                            fi
+                            
+                            sleep 10
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Smoke Test') {
+            steps {
+                script {
+                    echo "=== Running smoke tests on idle environment ==="
+                    sh '''
+                        source $WORKSPACE/deployment.env
+                        
+                        # Get ALB DNS name
+                        ALB_DNS=$(aws elbv2 describe-load-balancers \
+                            --load-balancer-arns ${ALB_ARN} \
+                            --query 'LoadBalancers[0].DNSName' \
+                            --output text)
+                        
+                        echo "Testing application health on test port (8080)..."
+                        
+                        # Test against test listener (port 8080) which points to idle color
+                        for i in {1..10}; do
+                            STATUS=$(curl -s -o /dev/null -w "%{http_code}" \
+                                http://$ALB_DNS:8080/health)
+                            
+                            if [ "$STATUS" == "200" ]; then
+                                echo "✓ Health check passed"
+                                
+                                # Run more tests
+                                curl -s http://$ALB_DNS:8080/api/items | jq . && echo "✓ API test passed"
+                                
+                                break
+                            fi
+                            
+                            if [ $i -eq 10 ]; then
+                                echo "✗ Smoke tests failed after 10 attempts"
+                                exit 1
+                            fi
+                            
+                            echo "Attempt $i/10: Health check returned $STATUS, retrying..."
+                            sleep 5
+                        done
+                    '''
+                }
+            }
+        }
+
+        stage('Switch Traffic') {
+            when {
+                expression {
+                    return env.DEPLOYMENT_ENV == 'production'
+                }
+            }
+            steps {
+                script {
+                    echo "=== Switching traffic to new color ==="
+                    sh '''
+                        source $WORKSPACE/deployment.env
+                        
+                        echo "Updating ALB listener to point to ${IDLE_TG}..."
+                        
+                        aws elbv2 modify-listener \
+                            --listener-arn ${MAIN_LISTENER_ARN} \
+                            --default-actions Type=forward,TargetGroupArn=${IDLE_TG}
+                        
+                        echo "✓ Traffic switched to ${IDLE_COLOR}"
+                        
+                        # Verify
+                        sleep 5
+                        ACTIVE=$(aws elbv2 describe-listeners \
+                            --listener-arns ${MAIN_LISTENER_ARN} \
+                            --query 'Listeners[0].DefaultActions[0].TargetGroupArn' \
+                            --output text)
+                        
+                        if [[ $ACTIVE == ${IDLE_TG} ]]; then
+                            echo "✓ Listener configuration verified"
+                        else
+                            echo "✗ Listener configuration mismatch"
+                            exit 1
+                        fi
+                    '''
+                }
+            }
+        }
+
+        stage('Log Deployment') {
+            steps {
+                script {
+                    echo "=== Recording deployment to S3 ==="
+                    sh '''
+                        source $WORKSPACE/deployment.env
+                        
+                        DEPLOYMENT_RECORD=$(cat <<EOF
+                        {
+                            "timestamp": "$(date -u +'%Y-%m-%dT%H:%M:%SZ')",
+                            "git_sha": "$(git rev-parse HEAD)",
+                            "image_tag": "${IMAGE_TAG}",
+                            "previous_color": "${CURRENT_COLOR}",
+                            "new_color": "${IDLE_COLOR}",
+                            "result": "success",
+                            "deployed_by": "${BUILD_USER}",
+                            "build_url": "${BUILD_URL}"
+                        }
+                        EOF
+                        )
+                        
+                        echo $DEPLOYMENT_RECORD | aws s3 cp - \
+                            s3://${DEPLOYMENT_LOG_BUCKET}/deployment-log.jsonl \
+                            --sse AES256 --append-only
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                echo "=== Deployment Successful ==="
+                sh '''
+                    source $WORKSPACE/deployment.env
+                    
+                    MESSAGE="✅ Deployment successful: $IDLE_COLOR now live"
+                    DETAILS="Environment: ${DEPLOYMENT_ENV}%0AImage: ${ECR_REPO}:${IMAGE_TAG}%0ACommit: $(git rev-parse HEAD | cut -c1-7)"
+                    
+                    curl -X POST "${SLACK_WEBHOOK}" \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"${MESSAGE}\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*${MESSAGE}*\n${DETAILS}\"}}]}"
+                '''
+            }
+        }
+
+        failure {
+            script {
+                echo "=== Deployment Failed - Not Switching Traffic ==="
+                sh '''
+                    source $WORKSPACE/deployment.env
+                    
+                    MESSAGE="❌ Deployment failed - NO TRAFFIC SWITCH"
+                    DETAILS="Environment: ${DEPLOYMENT_ENV}%0AColor: ${IDLE_COLOR}%0AURL: ${BUILD_URL}"
+                    
+                    curl -X POST "${SLACK_WEBHOOK}" \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"${MESSAGE}\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*${MESSAGE}*\n${DETAILS}\"}}]}"
+                '''
+            }
+        }
+
+        always {
+            script {
+                echo "=== Cleanup ==="
+                cleanWs()
+            }
+        }
+    }
+}

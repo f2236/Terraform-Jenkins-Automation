@@ -1,0 +1,249 @@
+// infra-pipeline - Parameterized Jenkinsfile for Terraform Infrastructure Management
+// Task 6: Terraform CI/CD with security scanning and approval gates
+
+pipeline {
+    agent {
+        label 'linux-agent'
+    }
+
+    parameters {
+        choice(
+            name: 'ACTION',
+            choices: ['plan', 'apply', 'destroy'],
+            description: 'Terraform action to perform'
+        )
+        booleanParam(
+            name: 'AUTO_APPROVE',
+            defaultValue: false,
+            description: 'Skip manual approval step (not recommended for production)'
+        )
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 2, unit: 'HOURS')
+        timestamps()
+    }
+
+    environment {
+        TF_VERSION = "1.6.0"
+        AWS_DEFAULT_REGION = "us-east-1"
+        AWS_CREDENTIALS = credentials('aws-credentials')
+        SLACK_WEBHOOK = credentials('slack-webhook')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "=== Checking out infrastructure code ==="
+                    checkout scm
+
+                    sh '''
+                        echo "Branch: $(git rev-parse --abbrev-ref HEAD)"
+                        echo "Commit: $(git rev-parse HEAD)"
+                        echo "Author: $(git log -1 --pretty=format:'%an')"
+                    '''
+                }
+            }
+        }
+
+        stage('Fmt & Validate') {
+            steps {
+                script {
+                    echo "=== Validating Terraform configuration ==="
+                    sh '''
+                        cd terraform
+                        
+                        echo "Checking terraform formatting..."
+                        if ! terraform fmt -check -recursive .; then
+                            echo "ERROR: Terraform files are not properly formatted"
+                            terraform fmt -recursive .
+                            exit 1
+                        fi
+                        
+                        echo "Validating terraform configuration..."
+                        terraform validate
+                        
+                        echo "✓ Formatting and validation passed"
+                    '''
+                }
+            }
+        }
+
+        stage('Security Scan') {
+            steps {
+                script {
+                    echo "=== Running tfsec security scan ==="
+                    sh '''
+                        cd terraform
+                        
+                        echo "Scanning for security issues..."
+                        tfsec . --format json > tfsec-report.json || true
+                        tfsec . --format table
+                        
+                        # Check for HIGH severity findings
+                        HIGH_FINDINGS=$(jq '[.[] | select(.rule.severity == "HIGH")] | length' tfsec-report.json)
+                        
+                        if [ "$HIGH_FINDINGS" -gt 0 ]; then
+                            echo "ERROR: Found $HIGH_FINDINGS HIGH severity issues"
+                            exit 1
+                        fi
+                        
+                        echo "✓ Security scan passed"
+                    '''
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'terraform/tfsec-report.json', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Plan') {
+            steps {
+                script {
+                    echo "=== Running terraform plan ==="
+                    sh '''
+                        cd terraform
+                        
+                        terraform init -upgrade
+                        terraform plan -out=tfplan -lock=true
+                        
+                        echo "✓ Plan completed successfully"
+                    '''
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'terraform/tfplan', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Manual Approval') {
+            when {
+                expression {
+                    return (params.ACTION == 'apply' || params.ACTION == 'destroy') && !params.AUTO_APPROVE
+                }
+            }
+            steps {
+                script {
+                    echo "=== Waiting for manual approval ==="
+                    
+                    def userInput = input(
+                        id: 'terraform-approval',
+                        message: "Approve terraform ${params.ACTION}?",
+                        ok: 'Deploy',
+                        submitter: 'terraform-approvers',
+                        parameters: [
+                            string(name: 'APPROVAL_REASON', defaultValue: '', description: 'Reason for approval'),
+                            booleanParam(name: 'CONTINUE', defaultValue: false, description: 'I have reviewed the plan and approve')
+                        ]
+                    )
+
+                    if (!userInput) {
+                        error('Approval denied - pipeline will not proceed')
+                    }
+
+                    echo "Approval reason: ${userInput}"
+                }
+            }
+        }
+
+        stage('Apply') {
+            when {
+                expression {
+                    return params.ACTION == 'apply'
+                }
+            }
+            steps {
+                script {
+                    echo "=== Applying terraform changes ==="
+                    sh '''
+                        cd terraform
+                        
+                        # Verify plan file exists
+                        if [ ! -f tfplan ]; then
+                            echo "ERROR: Plan file not found"
+                            exit 1
+                        fi
+                        
+                        terraform apply -lock=true -input=false tfplan
+                        
+                        echo "✓ Apply completed successfully"
+                    '''
+                }
+            }
+            post {
+                always {
+                    sh '''
+                        cd terraform
+                        terraform output -json > outputs.json
+                    '''
+                    archiveArtifacts artifacts: 'terraform/outputs.json', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Destroy') {
+            when {
+                expression {
+                    return params.ACTION == 'destroy'
+                }
+            }
+            steps {
+                script {
+                    echo "=== Destroying terraform resources ==="
+                    sh '''
+                        cd terraform
+                        
+                        terraform destroy -lock=true -auto-approve
+                        
+                        echo "✓ Destroy completed successfully"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                echo "=== Pipeline Cleanup ==="
+                sh '''
+                    cd terraform
+                    terraform show -json tfplan > tfplan.json || true
+                '''
+                archiveArtifacts artifacts: 'terraform/tfplan.json', allowEmptyArchive: true
+            }
+        }
+
+        success {
+            script {
+                echo "=== Pipeline Successful ==="
+                sh '''
+                    STATUS="✅ Terraform ${ACTION} succeeded"
+                    DETAILS="Build: ${BUILD_NUMBER}%0AJob: ${JOB_NAME}%0AAction: ${ACTION}%0AURL: ${BUILD_URL}"
+                    curl -X POST "${SLACK_WEBHOOK}" \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"${STATUS}\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*${STATUS}*\n${DETAILS}\"}}]}"
+                '''
+            }
+        }
+
+        failure {
+            script {
+                echo "=== Pipeline Failed ==="
+                sh '''
+                    STATUS="❌ Terraform ${ACTION} failed"
+                    DETAILS="Build: ${BUILD_NUMBER}%0AJob: ${JOB_NAME}%0AAction: ${ACTION}%0AURL: ${BUILD_URL}"
+                    curl -X POST "${SLACK_WEBHOOK}" \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"${STATUS}\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*${STATUS}*\n${DETAILS}\"}}]}"
+                '''
+            }
+        }
+    }
+}

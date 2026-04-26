@@ -1,0 +1,81 @@
+# Terraform state files (NEVER commit!)
+*.tfstate
+*.tfstate.*
+.terraform/
+.terraform.lock.hcl
+
+# AWS Credentials (NEVER commit!)
+.env
+.env.local
+~/.aws/credentials
+~/.aws/config
+
+# Jenkins Secrets (NEVER commit!)
+secrets.txt
+.jenkins/secrets/
+jenkins/secrets/
+
+# SSH Keys (NEVER commit!)
+*.pem
+*.key
+*.pub
+private_key
+id_rsa
+id_rsa.pub
+
+# IDE and Editor files
+.vscode/
+.idea/
+*.swp
+*.swo
+*.swn
+*~
+.DS_Store
+
+# Build and Package artifacts
+node_modules/
+dist/
+build/
+*.zip
+*.tar.gz
+
+# Python artifacts
+__pycache__/
+*.pyc
+*.pyo
+*.egg-info/
+.pytest_cache/
+.coverage
+htmlcov/
+venv/
+env/
+
+# Java artifacts
+target/
+*.jar
+.gradle/
+
+# Docker artifacts
+docker-compose.override.yml
+
+# Temporary files
+temp/
+tmp/
+*.log
+
+# OS-specific
+Thumbs.db
+.DS_Store
+
+# Git workflow
+.git/
+
+# Sensitive configuration
+config/secrets.yaml
+config/credentials.json
+sonarqube-token.txt
+slack-webhook.txt
+
+# Deployment logs
+deployment-log.jsonl
+.deployment-lock

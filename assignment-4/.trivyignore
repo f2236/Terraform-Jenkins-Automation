@@ -1,0 +1,14 @@
+# Trivy Vulnerability Ignore File
+# Format: <vulnerability_id> - <justification>
+
+# Example entries (uncomment and update based on actual findings):
+
+# CVE-2021-12345
+# justification: False positive - not exploitable in our use case
+
+# Example Node.js vulnerability:
+# npm-package-name
+# justification: Package A has a known CVE but patch not available yet. Mitigated by input validation.
+
+# Alpine Linux base image vulnerabilities are expected
+# Any vulnerabilities in build-only dependencies are acceptable as they don't make it to final image

@@ -1,0 +1,242 @@
+// Jenkinsfile - Declarative Pipeline for Sample Application
+// Task 2: Multi-stage pipeline with parallel testing and notifications
+
+pipeline {
+    agent {
+        label 'linux-agent'
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '20'))
+        timeout(time: 1, unit: 'HOURS')
+        timestamps()
+    }
+
+    environment {
+        // Application Configuration
+        APP_NAME = "devops-sample-app"
+        REGISTRY = credentials('docker-registry-url')  // e.g., 123456789.dkr.ecr.us-east-1.amazonaws.com
+        IMAGE_TAG = "${BUILD_NUMBER}-${GIT_COMMIT.take(7)}"
+        SONAR_PROJECT_KEY = "devops-a4-app"
+        SONAR_SERVER_URL = credentials('sonarqube-server-url')
+
+        // Notification Settings
+        SLACK_WEBHOOK = credentials('slack-webhook')
+        AWS_CREDENTIALS = credentials('aws-credentials')
+    }
+
+    stages {
+        stage('Checkout') {
+            steps {
+                script {
+                    echo "=== Checking out code from Git ==="
+                    checkout scm
+
+                    // Log git information
+                    sh '''
+                        echo "Git branch: $(git rev-parse --abbrev-ref HEAD)"
+                        echo "Git commit: $(git rev-parse HEAD)"
+                        echo "Git remote: $(git config --get remote.origin.url)"
+                    '''
+                }
+            }
+        }
+
+        stage('Build') {
+            steps {
+                script {
+                    echo "=== Building application ==="
+                    dir('app') {
+                        sh '''
+                            echo "Installing dependencies..."
+                            npm install
+                            echo "Build successful!"
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Test') {
+            parallel {
+                stage('Unit Tests') {
+                    steps {
+                        script {
+                            echo "=== Running unit tests ==="
+                            dir('app') {
+                                sh '''
+                                    echo "Executing unit tests..."
+                                    npm run test:unit -- --coverage --testResultsProcessor=jest-junit
+
+                                    echo "Unit tests completed!"
+                                '''
+                            }
+                        }
+                    }
+                    post {
+                        always {
+                            junit allowEmptyResults: true, testResults: 'app/junit.xml'
+                            publishHTML([
+                                reportDir: 'app/coverage',
+                                reportFiles: 'index.html',
+                                reportName: 'Coverage Report - Unit Tests'
+                            ])
+                        }
+                    }
+                }
+
+                stage('Integration Tests') {
+                    steps {
+                        script {
+                            echo "=== Running integration tests ==="
+                            dir('app') {
+                                sh '''
+                                    echo "Executing integration tests..."
+                                    npm run test:integration -- --coverage --testResultsProcessor=jest-junit
+
+                                    echo "Integration tests completed!"
+                                '''
+                            }
+                        }
+                    }
+                    post {
+                        always {
+                            junit allowEmptyResults: true, testResults: 'app/junit.xml'
+                            publishHTML([
+                                reportDir: 'app/coverage',
+                                reportFiles: 'index.html',
+                                reportName: 'Coverage Report - Integration Tests'
+                            ])
+                        }
+                    }
+                }
+            }
+        }
+
+        stage('Static Analysis') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "=== Running SonarQube analysis ==="
+                    dir('app') {
+                        sh '''
+                            echo "Scanning code with SonarQube..."
+                            sonar-scanner \
+                                -Dsonar.projectKey=${SONAR_PROJECT_KEY} \
+                                -Dsonar.sources=src \
+                                -Dsonar.tests=tests \
+                                -Dsonar.coverage.exclusions=tests/** \
+                                -Dsonar.javascript.lcov.reportPaths=coverage/lcov.info \
+                                -Dsonar.host.url=${SONAR_SERVER_URL}
+                        '''
+                    }
+                }
+            }
+        }
+
+        stage('Package') {
+            steps {
+                script {
+                    echo "=== Packaging application ==="
+                    sh '''
+                        echo "Creating artifact..."
+                        cd app
+                        tar -czf ../devops-app-${BUILD_NUMBER}.tar.gz src/ package*.json
+                        echo "Artifact created: devops-app-${BUILD_NUMBER}.tar.gz"
+                    '''
+                }
+            }
+            post {
+                always {
+                    archiveArtifacts artifacts: 'devops-app-*.tar.gz', allowEmptyArchive: true
+                }
+            }
+        }
+
+        stage('Docker Build') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "=== Building Docker image ==="
+                    sh '''
+                        cd app
+                        docker build \
+                            -t ${APP_NAME}:${BUILD_NUMBER} \
+                            -t ${APP_NAME}:latest \
+                            .
+                        echo "Docker image built successfully"
+                    '''
+                }
+            }
+        }
+
+        stage('Deploy-Staging') {
+            when {
+                branch 'main'
+            }
+            steps {
+                script {
+                    echo "=== Deploying to staging ==="
+                    sh '''
+                        echo "Deployment to staging would occur here"
+                        echo "Container: ${APP_NAME}:${BUILD_NUMBER}"
+                        echo "Build URL: ${BUILD_URL}"
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        always {
+            script {
+                echo "=== Pipeline Cleanup ==="
+                // Clean workspace
+                cleanWs()
+            }
+        }
+
+        success {
+            script {
+                echo "=== Build Successful ==="
+                sh '''
+                    MESSAGE="✅ Build #${BUILD_NUMBER} SUCCESS on ${GIT_BRANCH}"
+                    DETAILS="Job: ${JOB_NAME}%0ACommit: ${GIT_COMMIT}%0ABuild URL: ${BUILD_URL}"
+                    curl -X POST "${SLACK_WEBHOOK}" \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"${MESSAGE}\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*${MESSAGE}*\n${DETAILS}\"}}]}"
+                '''
+            }
+        }
+
+        failure {
+            script {
+                echo "=== Build Failed ==="
+                sh '''
+                    MESSAGE="❌ Build #${BUILD_NUMBER} FAILED on ${GIT_BRANCH}"
+                    DETAILS="Job: ${JOB_NAME}%0ACommit: ${GIT_COMMIT}%0ABuild URL: ${BUILD_URL}"
+                    curl -X POST "${SLACK_WEBHOOK}" \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"${MESSAGE}\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*${MESSAGE}*\n${DETAILS}\"}}]}"
+                '''
+            }
+        }
+
+        unstable {
+            script {
+                echo "=== Build Unstable ==="
+                sh '''
+                    MESSAGE="⚠️ Build #${BUILD_NUMBER} UNSTABLE on ${GIT_BRANCH}"
+                    DETAILS="Job: ${JOB_NAME}%0ACommit: ${GIT_COMMIT}%0ABuild URL: ${BUILD_URL}"
+                    curl -X POST "${SLACK_WEBHOOK}" \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"${MESSAGE}\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*${MESSAGE}*\n${DETAILS}\"}}]}"
+                '''
+            }
+        }
+    }
+}

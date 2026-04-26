@@ -1,0 +1,197 @@
+// Rollback Pipeline for Blue-Green Deployment
+// Task 7: Manual rollback to previous color
+
+pipeline {
+    agent {
+        label 'linux-agent'
+    }
+
+    options {
+        buildDiscarder(logRotator(numToKeepStr: '10'))
+        timeout(time: 10, unit: 'MINUTES')
+        timestamps()
+    }
+
+    environment {
+        AWS_REGION = "us-east-1"
+        MAIN_LISTENER_ARN = credentials('main-listener-arn')
+        BLUE_TG = credentials('blue-target-group-arn')
+        GREEN_TG = credentials('green-target-group-arn')
+        SLACK_WEBHOOK = credentials('slack-webhook')
+        DEPLOYMENT_LOG_BUCKET = credentials('deployment-log-bucket')
+    }
+
+    stages {
+        stage('Determine Current Color') {
+            steps {
+                script {
+                    echo "=== Determining current active color ==="
+                    sh '''
+                        ACTIVE_TG=$(aws elbv2 describe-listeners \
+                            --listener-arns ${MAIN_LISTENER_ARN} \
+                            --query 'Listeners[0].DefaultActions[0].TargetGroupArn' \
+                            --output text)
+                        
+                        if [[ $ACTIVE_TG == *"blue"* ]]; then
+                            echo "CURRENT_COLOR=blue" >> $WORKSPACE/rollback.env
+                            echo "PREVIOUS_COLOR=green" >> $WORKSPACE/rollback.env
+                            echo "PREVIOUS_TG=${GREEN_TG}" >> $WORKSPACE/rollback.env
+                        else
+                            echo "CURRENT_COLOR=green" >> $WORKSPACE/rollback.env
+                            echo "PREVIOUS_COLOR=blue" >> $WORKSPACE/rollback.env
+                            echo "PREVIOUS_TG=${BLUE_TG}" >> $WORKSPACE/rollback.env
+                        fi
+                        
+                        source $WORKSPACE/rollback.env
+                        echo "Current (production): $CURRENT_COLOR"
+                        echo "Reverting to: $PREVIOUS_COLOR"
+                    '''
+                    load "${WORKSPACE}/rollback.env"
+                }
+            }
+        }
+
+        stage('Approval') {
+            steps {
+                script {
+                    echo "=== Waiting for approval to rollback ==="
+                    input(
+                        id: 'rollback-approval',
+                        message: "Rollback from ${CURRENT_COLOR} to ${PREVIOUS_COLOR}?",
+                        ok: 'Rollback'
+                    )
+                }
+            }
+        }
+
+        stage('Rollback Traffic') {
+            steps {
+                script {
+                    echo "=== Rolling back traffic to previous color ==="
+                    sh '''
+                        source $WORKSPACE/rollback.env
+                        
+                        echo "Switching ALB listener back to ${PREVIOUS_COLOR}..."
+                        
+                        aws elbv2 modify-listener \
+                            --listener-arn ${MAIN_LISTENER_ARN} \
+                            --default-actions Type=forward,TargetGroupArn=${PREVIOUS_TG}
+                        
+                        echo "✓ Traffic switched to ${PREVIOUS_COLOR}"
+                        
+                        sleep 5
+                        
+                        # Verify
+                        ACTIVE=$(aws elbv2 describe-listeners \
+                            --listener-arns ${MAIN_LISTENER_ARN} \
+                            --query 'Listeners[0].DefaultActions[0].TargetGroupArn' \
+                            --output text)
+                        
+                        if [[ $ACTIVE == ${PREVIOUS_TG} ]]; then
+                            echo "✓ Listener configuration verified"
+                        else
+                            echo "✗ Verification failed!"
+                            exit 1
+                        fi
+                    '''
+                }
+            }
+        }
+
+        stage('Log Rollback') {
+            steps {
+                script {
+                    echo "=== Recording rollback to S3 ==="
+                    sh '''
+                        source $WORKSPACE/rollback.env
+                        
+                        ROLLBACK_RECORD=$(cat <<EOF
+                        {
+                            "timestamp": "$(date -u +'%Y-%m-%dT%H:%M:%SZ')",
+                            "previous_color": "${CURRENT_COLOR}",
+                            "new_color": "${PREVIOUS_COLOR}",
+                            "result": "rolled-back",
+                            "triggered_by": "${BUILD_USER}",
+                            "build_url": "${BUILD_URL}"
+                        }
+                        EOF
+                        )
+                        
+                        echo $ROLLBACK_RECORD | aws s3 cp - \
+                            s3://${DEPLOYMENT_LOG_BUCKET}/deployment-log.jsonl \
+                            --sse AES256 --append-only
+                    '''
+                }
+            }
+        }
+
+        stage('Verify Health') {
+            steps {
+                script {
+                    echo "=== Verifying rolled-back environment health ==="
+                    sh '''
+                        source $WORKSPACE/rollback.env
+                        
+                        echo "Checking target group health..."
+                        
+                        HEALTHY=$(aws elbv2 describe-target-health \
+                            --target-group-arn ${PREVIOUS_TG} \
+                            --query 'length(TargetHealthDescriptions[?TargetHealth.State==`healthy`])' \
+                            --output text)
+                        
+                        TOTAL=$(aws elbv2 describe-target-health \
+                            --target-group-arn ${PREVIOUS_TG} \
+                            --query 'length(TargetHealthDescriptions)' \
+                            --output text)
+                        
+                        echo "Healthy targets: $HEALTHY/$TOTAL"
+                        
+                        if [ "$HEALTHY" -lt 1 ]; then
+                            echo "⚠️  WARNING: No healthy targets in ${PREVIOUS_COLOR}"
+                        else
+                            echo "✓ Rolled-back environment is healthy"
+                        fi
+                    '''
+                }
+            }
+        }
+    }
+
+    post {
+        success {
+            script {
+                echo "=== Rollback Complete ==="
+                sh '''
+                    source $WORKSPACE/rollback.env
+                    
+                    MESSAGE="✅ Rollback successful: ${PREVIOUS_COLOR} restored"
+                    DETAILS="Rolled back from: ${CURRENT_COLOR}%0ARestored to: ${PREVIOUS_COLOR}%0AURL: ${BUILD_URL}"
+                    
+                    curl -X POST "${SLACK_WEBHOOK}" \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"${MESSAGE}\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*${MESSAGE}*\n${DETAILS}\"}}]}"
+                '''
+            }
+        }
+
+        failure {
+            script {
+                echo "=== Rollback Failed ==="
+                sh '''
+                    MESSAGE="❌ Rollback FAILED - Manual intervention required"
+                    DETAILS="URL: ${BUILD_URL}%0ACheck Jenkins logs for details"
+                    
+                    curl -X POST "${SLACK_WEBHOOK}" \
+                        -H 'Content-Type: application/json' \
+                        -d "{\"text\":\"${MESSAGE}\",\"blocks\":[{\"type\":\"section\",\"text\":{\"type\":\"mrkdwn\",\"text\":\"*${MESSAGE}*\n${DETAILS}\"}}]}"
+                '''
+            }
+        }
+
+        always {
+            script {
+                cleanWs()
+            }
+        }
+    }
+}
